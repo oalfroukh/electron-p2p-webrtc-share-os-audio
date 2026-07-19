@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>WebRTC P2P Call</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <!-- ── Titlebar ── -->
+    <div id="titlebar">
+      <div class="dot"></div>
+      <div class="dot"></div>
+      <div class="dot"></div>
+      <span class="app-title">WebRTC P2P</span>
+      <span class="app-sub">/ mic call · screen share · echo demo</span>
+      <div id="status-pill">
+        <div id="status-dot" class="dot"></div>
+        <span id="status-text">Disconnected</span>
+      </div>
+    </div>
+
+    <div id="app">
+      <!-- ══ SIDEBAR ══ -->
+      <div id="sidebar">
+        <!-- Server info -->
+        <div id="ip-box">
+          <div class="sec-label" style="margin-bottom: 6px">
+            📡 This PC's signaling server
+          </div>
+          <div id="ip-list"><span class="muted">Detecting…</span></div>
+          <div class="muted" style="margin-top: 5px">
+            Other PC pastes one of these URLs
+          </div>
+        </div>
+
+        <!-- Connect -->
+        <div>
+          <div class="sec-label">Connect</div>
+          <label class="field-label"
+            >Server URL
+            <span style="color: #4f9fff"
+              >(PC #1: localhost · PC #2: PC #1's IP)</span
+            ></label
+          >
+          <input
+            id="inp-server"
+            type="text"
+            placeholder="ws://localhost:8765"
+          />
+          <label class="field-label" style="margin-top: 8px"
+            >Room ID
+            <span style="color: #555870">(same on both PCs)</span></label
+          >
+          <input id="inp-room" type="text" placeholder="room-1" />
+          <button id="btn-join" class="btn-join">JOIN ROOM</button>
+          <button id="btn-leave" class="btn-leave">LEAVE ROOM</button>
+        </div>
+
+        <div class="divider"></div>
+
+        <!-- Pre-call settings -->
+        <div>
+          <div>
+            <!-- ── New Device Pickers ── -->
+            <label class="field-label" style="margin-top: 12px"
+              >Microphone Input</label
+            >
+            <select id="sel-mic" class="app-select"></select>
+
+            <label class="field-label" style="margin-top: 8px"
+              >Speaker Output</label
+            >
+            <select id="sel-speaker" class="app-select"></select>
+          </div>
+          <div class="sec-label">Audio / Video Settings</div>
+
+          <label class="tog-row on" id="row-aec">
+            <input type="checkbox" id="chk-aec" checked />
+            <div class="tog-track"></div>
+            <div class="tog-label">
+              Echo Cancellation<small>Re-join to apply</small>
+            </div>
+          </label>
+
+          <label class="tog-row on" id="row-ns">
+            <input type="checkbox" id="chk-ns" checked />
+            <div class="tog-track"></div>
+            <div class="tog-label">
+              Noise Suppression<small>Re-join to apply</small>
+            </div>
+          </label>
+        </div>
+
+        <div class="divider"></div>
+
+        <!-- Stats -->
+        <div>
+          <div
+            class="sec-label"
+            style="
+              display: flex;
+              align-items: center;
+              justify-content: space-between;
+            "
+          >
+            <span>WebRTC Stats</span>
+            <button
+              id="btn-webrtc-internals"
+              class="btn-mini"
+              title="Open chrome://webrtc-internals in its own window"
+            >
+              internals ↗
+            </button>
+          </div>
+          <div class="stat-row">
+            <span class="sk">ICE</span> <span class="sv" id="st-ice">—</span>
+          </div>
+          <div class="stat-row">
+            <span class="sk">Connection</span>
+            <span class="sv" id="st-conn">—</span>
+          </div>
+          <div class="stat-row">
+            <span class="sk">Audio TX</span>
+            <span class="sv" id="st-atx">0</span>
+          </div>
+          <div class="stat-row">
+            <span class="sk">Audio RX</span>
+            <span class="sv" id="st-arx">0</span>
+          </div>
+          <div class="stat-row">
+            <span class="sk">Echo Risk</span>
+            <span class="sv" id="st-echo">—</span>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <!-- Log -->
+        <div
+          style="
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+            min-height: 0;
+          "
+        >
+          <div class="sec-label">Event Log</div>
+          <div id="log"></div>
+        </div>
+      </div>
+      <!-- /sidebar -->
+
+      <!-- ══ MAIN ══ -->
+      <div id="main">
+        <!-- Video tiles -->
+        <div id="videos">
+          <div class="vtile">
+            <div class="vtile-head">
+              <span class="vtile-lbl">Local</span>
+              <div class="ind" id="local-ind"></div>
+            </div>
+            <video id="local-video" autoplay muted playsinline></video>
+            <!-- Camera-off overlay sits inside the local tile -->
+            <div id="cam-overlay">
+              <div class="big">📷</div>
+              <span>Camera off</span>
+            </div>
+          </div>
+
+          <div class="vtile">
+            <div class="vtile-head">
+              <span class="vtile-lbl">Remote</span>
+              <div class="ind" id="remote-ind"></div>
+            </div>
+            <video id="remote-video" autoplay playsinline></video>
+            <!-- Shown when the peer's video track is muted (paused, not ended) —
+             e.g. they stopped screen share with no camera to fall back to.
+             The <video> element itself just freezes on the last frame
+             otherwise, which looks like "stopping share didn't work". -->
+            <div id="remote-video-overlay">
+              <div class="big">📡</div>
+              <span>Peer's video paused</span>
+            </div>
+          </div>
+        </div>
+        <!-- /videos -->
+
+        <!-- Echo warning banner -->
+        <div id="echo-banner">
+          <div class="echo-icon">🔊</div>
+          <div class="echo-body">
+            <div class="echo-title">⚠ ECHO BUG ACTIVE — OS audio loopback</div>
+            <div class="echo-sub">
+              This PC is sending system audio (including the call) back to the
+              remote peer. They will hear their own voice delayed.
+            </div>
+          </div>
+        </div>
+
+        <!-- Remote audio track isolation panel (debug tool) -->
+        <div id="track-panel">
+          <div class="track-panel-head">
+            🎧 Remote Audio Tracks
+            <span class="track-panel-hint"
+              >— isolate one to verify its exact source</span
+            >
+          </div>
+          <div id="track-list"></div>
+        </div>
+
+        <!-- ── Controls bar ── -->
+        <div id="controls">
+          <!-- Mic -->
+          <div class="cc-wrap">
+            <button class="cc-btn" id="btn-mic">🎙</button>
+            <div class="cc-lbl" id="lbl-mic">Mute</div>
+          </div>
+
+          <!-- Camera -->
+          <div class="cc-wrap">
+            <button class="cc-btn" id="btn-cam">📷</button>
+            <div class="cc-lbl" id="lbl-cam">Cam Off</div>
+          </div>
+
+          <!-- Screen share -->
+          <div class="cc-wrap">
+            <button class="cc-btn" id="btn-share">🖥</button>
+            <div class="cc-lbl" id="lbl-share">Share Screen</div>
+          </div>
+
+          <div class="cc-sep"></div>
+
+          <!-- Start call (visible when peer present, not yet in call) -->
+          <div class="cc-wrap">
+            <button class="cc-btn call-btn" id="btn-call" style="display: none">
+              📞
+            </button>
+            <div class="cc-lbl">Start Call</div>
+          </div>
+
+          <!-- Hang up (visible while calling / ringing / in-call) -->
+          <div class="cc-wrap">
+            <button
+              class="cc-btn hang-btn"
+              id="btn-hangup"
+              style="display: none"
+            >
+              📵
+            </button>
+            <div class="cc-lbl">Hang Up</div>
+          </div>
+        </div>
+        <!-- /controls -->
+
+        <!-- ── Incoming call overlay ── -->
+        <div id="incoming">
+          <div class="ring-emoji">📲</div>
+          <div class="inc-title">Incoming Call</div>
+          <div class="inc-sub">Remote peer wants to connect</div>
+          <div class="inc-btns">
+            <button class="btn-accept" id="btn-accept">✅ &nbsp;Accept</button>
+            <button class="btn-decline" id="btn-decline">
+              ❌ &nbsp;Decline
+            </button>
+          </div>
+        </div>
+      </div>
+      <!-- /main -->
+    </div>
+    <!-- /app -->
+
+    <!-- ══ Screen Share Picker ══ -->
+    <div id="screen-picker">
+      <div class="pick-title">Select Screen or Window to Share</div>
+      <div class="pick-sub">
+        Choose a source, configure audio, then click Start Sharing
+      </div>
+
+      <!-- OS audio toggle -->
+      <div id="picker-audio-row" class="on">
+        <input type="checkbox" id="chk-os-audio" checked />
+        <div class="atog"></div>
+        <div class="atog-text">
+          <div class="atog-title">Capture OS / System Audio</div>
+          <div class="atog-sub">
+            Captures all audio playing on this PC — speakers, apps, the call
+            itself
+          </div>
+          <div class="atog-warn">
+            ⚠ Echo bug reproduced — remote will hear their voice looped back
+          </div>
+        </div>
+      </div>
+
+      <div id="picker-native-fix-row" class="on" style="display: none">
+        <input type="checkbox" id="chk-native-audio-fix" checked />
+        <div class="atog"></div>
+        <div class="atog-text">
+          <div class="atog-title">
+            Use Native Process-Exclude Capture (Windows)
+          </div>
+          <div class="atog-sub">
+            Captures system audio while excluding this app's own output at the
+            OS level — fixes the echo even when speaker == loopback device.
+            Falls back to standard loopback if unchecked or unsupported.
+          </div>
+        </div>
+      </div>
+
+      <!-- Legacy capture technique toggle (mirrors production getConstraintsForMedia) -->
+      <div id="picker-legacy-row">
+        <input type="checkbox" id="chk-legacy-capture" />
+        <div class="atog"></div>
+        <div class="atog-text">
+          <div class="atog-title">Use Legacy chromeMediaSource Capture</div>
+          <div class="atog-sub">
+            getUserMedia + mandatory:{chromeMediaSource:"desktop"} for video
+            &amp; audio — bypasses Electron's setDisplayMediaRequestHandler
+            entirely, matching the production web-app's capture path
+            (getConstraintsForMedia)
+          </div>
+        </div>
+      </div>
+
+      <!-- Audio send mode — what actually goes out on the wire while sharing.
+       "Separate tracks" is the current/default behavior (mic + OS audio as
+       two independent RTCRtpSenders). The others are additional test
+       variants: mixing exercises a materially different signal path
+       (a single client-side-combined track, via Web Audio) worth testing
+       against the dual-track default. -->
+      <div id="picker-audiomode-row">
+        <div class="atog-title" style="margin-bottom: 6px">
+          Audio Send Mode
+          <span class="muted" style="font-weight: 400"
+            >(during share, only applies while OS audio is captured)</span
+          >
+        </div>
+        <label class="mode-opt">
+          <input type="radio" name="audio-send-mode" value="separate" checked />
+          <span
+            >Separate tracks
+            <small
+              >— mic &amp; OS audio sent as two independent senders (current
+              default)</small
+            ></span
+          >
+        </label>
+        <label class="mode-opt">
+          <input type="radio" name="audio-send-mode" value="mixed" />
+          <span
+            >Mixed — single track
+            <small
+              >— mic + OS combined client-side via Web Audio into one sent
+              track</small
+            ></span
+          >
+        </label>
+        <label class="mode-opt">
+          <input type="radio" name="audio-send-mode" value="os-only" />
+          <span
+            >OS audio only
+            <small>— mic muted for the duration of the share</small></span
+          >
+        </label>
+        <label class="mode-opt">
+          <input type="radio" name="audio-send-mode" value="mic-only" />
+          <span
+            >Mic only
+            <small>— OS audio captured locally but never sent</small></span
+          >
+        </label>
+      </div>
+
+      <div id="picker-grid"></div>
+
+      <div class="pick-actions">
+        <button class="pick-go" id="picker-ok" disabled>▶ Start Sharing</button>
+        <button class="pick-cancel" id="picker-cancel">Cancel</button>
+      </div>
+    </div>
+
+    <script src="renderer.js"></script>
+  </body>
+</html>

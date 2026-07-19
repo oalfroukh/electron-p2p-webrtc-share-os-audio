@@ -1,0 +1,3 @@
+/**/node_modules/**
+/native/**/bin/**
+/native/**/build/**

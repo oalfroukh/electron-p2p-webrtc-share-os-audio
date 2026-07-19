@@ -1,0 +1,11 @@
+{
+  "name": "loopback-capture",
+  "version": "1.0.0",
+  "private": true,
+  "main": "index.js",
+  "gypfile": true,
+  "dependencies": {
+    "node-addon-api": "^7.1.0",
+    "setDisplayMediaRequestHandlerTest": "file:.."
+  }
+}
