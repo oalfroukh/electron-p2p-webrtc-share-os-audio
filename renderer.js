@@ -1092,11 +1092,22 @@ async function buildNativeOsAudioTrack() {
     );
     return null;
   }
+  if (startResult.warning) {
+    log(`Native capture warning: ${startResult.warning}`, "warn");
+  }
+
+  const nativeSampleRate = startResult.sampleRate || 48000;
+  const nativeChannels = startResult.channels || 2;
+  log(
+    `Native capture format: ${nativeSampleRate}Hz / ${nativeChannels}ch — AudioContext runs at ${ctx.sampleRate}Hz`,
+    "info",
+  );
 
   const sessionNode = new AudioWorkletNode(ctx, "native-audio-ring-processor", {
     numberOfInputs: 0,
     numberOfOutputs: 1,
     outputChannelCount: [2],
+    processorOptions: { nativeSampleRate, nativeChannels },
   });
   const sessionDest = ctx.createMediaStreamDestination();
   sessionNode.connect(sessionDest);

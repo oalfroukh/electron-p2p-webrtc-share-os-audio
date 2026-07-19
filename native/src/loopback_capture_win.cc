@@ -16,6 +16,9 @@
 #include <vector>
 #include <string>
 #include <objidl.h>   // IAgileObject
+#include "ring_buffer.h"
+#include <chrono>
+#include <memory>
 
 using Microsoft::WRL::ComPtr;
 
@@ -81,11 +84,13 @@ public:
 struct CaptureState {
   std::atomic<bool> running{false};
   std::thread captureThread;
+  std::thread pumpThread;
   ComPtr<IAudioClient> audioClient;
   ComPtr<IAudioCaptureClient> captureClient;
   HANDLE audioEvent = nullptr;
   WAVEFORMATEX format{};
   Napi::ThreadSafeFunction tsfn;
+  std::unique_ptr<LockFreeRingBuffer> ring;
 };
 
 static CaptureState* g_capture = nullptr;
@@ -160,6 +165,12 @@ static HRESULT InitAndStartCapture(DWORD excludePid, std::string& stage) {
 
   g_capture->format = wfext.Format;
 
+  // ~2 seconds of headroom at this format — generous enough that the pump
+  // thread would have to be badly stalled before anything drops, but still
+  // a hard cap so memory can never grow unbounded.
+  size_t ringCapacity = (size_t)wfext.Format.nAvgBytesPerSec * 2;
+  g_capture->ring = std::make_unique<LockFreeRingBuffer>(ringCapacity);
+
   stage = "SetEventHandle";
   g_capture->audioEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   hr = g_capture->audioClient->SetEventHandle(g_capture->audioEvent);
@@ -193,26 +204,54 @@ static void CaptureThreadProc() {
       if (FAILED(hr)) break;
 
       size_t byteCount = (size_t)numFrames * g_capture->format.nBlockAlign;
-      auto* copy = new std::vector<uint8_t>(byteCount);
+
+      // Real-time-safe: no allocation, no blocking on Node — just a bounded
+      // lock-free write. If the pump thread is behind, this packet is
+      // dropped rather than stalling WASAPI's own capture buffer.
       if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-        std::fill(copy->begin(), copy->end(), 0);
+        static thread_local std::vector<uint8_t> silence; // reused, not reallocated per call
+        if (silence.size() < byteCount) silence.resize(byteCount, 0);
+        g_capture->ring->Write(silence.data(), byteCount);
       } else if (data) {
-        memcpy(copy->data(), data, byteCount);
+        g_capture->ring->Write(data, byteCount);
       }
 
       g_capture->captureClient->ReleaseBuffer(numFrames);
-
-      g_capture->tsfn.BlockingCall(copy, [](Napi::Env env, Napi::Function jsCallback, std::vector<uint8_t>* buf) {
-        Napi::Buffer<uint8_t> nodeBuf = Napi::Buffer<uint8_t>::Copy(env, buf->data(), buf->size());
-        jsCallback.Call({ nodeBuf });
-        delete buf;
-      });
-
       hr = g_capture->captureClient->GetNextPacketSize(&packetLength);
     }
   }
 
   CoUninitialize();
+}
+
+static void PumpThreadProc() {
+  std::vector<uint8_t> scratch;
+  auto lastDropLog = std::chrono::steady_clock::now();
+
+  while (g_capture->running) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    size_t got = g_capture->ring->Read(scratch, 64 * 1024);
+    if (got > 0) {
+      auto* copy = new std::vector<uint8_t>(scratch.begin(), scratch.begin() + got);
+      napi_status status = g_capture->tsfn.NonBlockingCall(copy,
+          [](Napi::Env env, Napi::Function jsCallback, std::vector<uint8_t>* buf) {
+            Napi::Buffer<uint8_t> nodeBuf = Napi::Buffer<uint8_t>::Copy(env, buf->data(), buf->size());
+            jsCallback.Call({ nodeBuf });
+            delete buf;
+          });
+      if (status != napi_ok) delete copy; // JS side behind — drop, don't pile up
+    }
+
+    auto now = std::chrono::steady_clock::now();
+    if (now - lastDropLog > std::chrono::seconds(5)) {
+      size_t dropped = g_capture->ring->DroppedBytesAndReset();
+      if (dropped > 0) {
+        fprintf(stderr, "[loopback-capture] dropped %zu bytes in last 5s (consumer behind)\n", dropped);
+      }
+      lastDropLog = now;
+    }
+  }
 }
 
 // ─── N-API exports ─────────────────────────────────────────────────────────────
@@ -243,7 +282,7 @@ Napi::Value Start(const Napi::CallbackInfo& info) {
   Napi::Function callback = info[1].As<Napi::Function>();
 
   g_capture = new CaptureState();
-  g_capture->tsfn = Napi::ThreadSafeFunction::New(env, callback, "LoopbackAudioChunk", 0, 1);
+  g_capture->tsfn = Napi::ThreadSafeFunction::New(env, callback, "LoopbackAudioChunk", /*maxQueueSize=*/ 8, /*initialThreadCount=*/ 1);
 
   std::string stage = "not started";
   HRESULT hr = InitAndStartCapture(pid, stage);
@@ -259,6 +298,7 @@ Napi::Value Start(const Napi::CallbackInfo& info) {
 
   g_capture->running = true;
   g_capture->captureThread = std::thread(CaptureThreadProc);
+  g_capture->pumpThread = std::thread(PumpThreadProc);
   return Napi::Boolean::New(env, true);
 }
 
@@ -269,6 +309,7 @@ Napi::Value Stop(const Napi::CallbackInfo& info) {
   g_capture->running = false;
   if (g_capture->audioEvent) SetEvent(g_capture->audioEvent);
   if (g_capture->captureThread.joinable()) g_capture->captureThread.join();
+  if (g_capture->pumpThread.joinable()) g_capture->pumpThread.join();
   if (g_capture->audioClient) g_capture->audioClient->Stop();
   g_capture->tsfn.Release();
   if (g_capture->audioEvent) CloseHandle(g_capture->audioEvent);

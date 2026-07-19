@@ -1,10 +1,16 @@
 class NativeAudioRingProcessor extends AudioWorkletProcessor {
-  constructor() {
+  constructor(options) {
     super();
-    this.channels = 2;
-    // ~1 second ring buffer at 48kHz — generous, since IPC jitter is small
-    // and we'd rather have a little latency than underruns/clicks.
-    this.capacityFrames = 48000;
+    const opts = options?.processorOptions || {};
+    // `sampleRate` here is an AudioWorkletGlobalScope global — it always
+    // equals the real AudioContext's actual sample rate, no need to pass
+    // it explicitly from the main thread.
+    this.nativeSampleRate = opts.nativeSampleRate || sampleRate;
+    this.nativeChannels = opts.nativeChannels || 2;
+    this.targetSampleRate = sampleRate;
+    this.resampleRatio = this.nativeSampleRate / this.targetSampleRate;
+
+    this.capacityFrames = this.targetSampleRate; // ~1 sec ring, at OUTPUT rate
     this.ring = [
       new Float32Array(this.capacityFrames),
       new Float32Array(this.capacityFrames),
@@ -13,21 +19,77 @@ class NativeAudioRingProcessor extends AudioWorkletProcessor {
     this.readIdx = 0;
     this.framesAvailable = 0;
 
-    this.port.onmessage = (e) => {
-      // e.data: Float32Array pairs, interleaved [L,R,L,R,...]
-      const interleaved = e.data;
-      const frameCount = interleaved.length / this.channels;
-      for (let i = 0; i < frameCount; i++) {
-        const w = (this.writeIdx + i) % this.capacityFrames;
-        this.ring[0][w] = interleaved[i * 2];
-        this.ring[1][w] = interleaved[i * 2 + 1];
-      }
-      this.writeIdx = (this.writeIdx + frameCount) % this.capacityFrames;
-      this.framesAvailable = Math.min(
-        this.framesAvailable + frameCount,
-        this.capacityFrames,
-      );
-    };
+    // Linear-interpolation resampler state — persists across postMessage
+    // chunk boundaries so there's no glitch/discontinuity at chunk edges.
+    this.resamplePhase = 0;
+    this.lastInputSample = [0, 0];
+
+    this.port.onmessage = (e) => this._handleChunk(e.data);
+  }
+
+  _handleChunk(interleavedInput) {
+    const nCh = this.nativeChannels;
+    const inFrameCount = interleavedInput.length / nCh;
+    if (inFrameCount === 0) return;
+
+    const left = new Float32Array(inFrameCount);
+    const right = new Float32Array(inFrameCount);
+    for (let i = 0; i < inFrameCount; i++) {
+      const l = interleavedInput[i * nCh];
+      const r = nCh >= 2 ? interleavedInput[i * nCh + 1] : l; // mono -> duplicate to both
+      left[i] = l;
+      right[i] = r;
+    }
+
+    if (this.resampleRatio === 1) {
+      this._writeToRing(left, right); // fast path — rates already match
+      return;
+    }
+
+    // Extended arrays prepend the last sample from the previous chunk so
+    // interpolation is continuous across chunk boundaries.
+    const extLeft = new Float32Array(inFrameCount + 1);
+    const extRight = new Float32Array(inFrameCount + 1);
+    extLeft[0] = this.lastInputSample[0];
+    extRight[0] = this.lastInputSample[1];
+    extLeft.set(left, 1);
+    extRight.set(right, 1);
+
+    const outFrameCount = Math.floor(
+      (inFrameCount - this.resamplePhase) / this.resampleRatio,
+    );
+    if (outFrameCount <= 0) return;
+
+    const outLeft = new Float32Array(outFrameCount);
+    const outRight = new Float32Array(outFrameCount);
+
+    let pos = this.resamplePhase;
+    for (let i = 0; i < outFrameCount; i++) {
+      const idx = Math.floor(pos);
+      const frac = pos - idx;
+      outLeft[i] = extLeft[idx] + (extLeft[idx + 1] - extLeft[idx]) * frac;
+      outRight[i] = extRight[idx] + (extRight[idx + 1] - extRight[idx]) * frac;
+      pos += this.resampleRatio;
+    }
+
+    this.resamplePhase = pos - inFrameCount;
+    this.lastInputSample = [left[inFrameCount - 1], right[inFrameCount - 1]];
+
+    this._writeToRing(outLeft, outRight);
+  }
+
+  _writeToRing(left, right) {
+    const n = left.length;
+    for (let i = 0; i < n; i++) {
+      const w = (this.writeIdx + i) % this.capacityFrames;
+      this.ring[0][w] = left[i];
+      this.ring[1][w] = right[i];
+    }
+    this.writeIdx = (this.writeIdx + n) % this.capacityFrames;
+    this.framesAvailable = Math.min(
+      this.framesAvailable + n,
+      this.capacityFrames,
+    );
   }
 
   process(inputs, outputs) {
@@ -37,11 +99,10 @@ class NativeAudioRingProcessor extends AudioWorkletProcessor {
     for (let ch = 0; ch < output.length; ch++) {
       const src = this.ring[Math.min(ch, 1)];
       for (let i = 0; i < frames; i++) {
-        if (this.framesAvailable > 0) {
-          output[ch][i] = src[(this.readIdx + i) % this.capacityFrames];
-        } else {
-          output[ch][i] = 0; // underrun — output silence rather than stale/garbage data
-        }
+        output[ch][i] =
+          this.framesAvailable > 0
+            ? src[(this.readIdx + i) % this.capacityFrames]
+            : 0;
       }
     }
 

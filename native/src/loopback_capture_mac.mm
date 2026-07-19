@@ -26,6 +26,10 @@
 #import <CoreAudio/AudioHardwareTapping.h>
 #import <CoreAudio/CATapDescription.h>
 #import <AudioToolbox/AudioToolbox.h>
+#include "ring_buffer.h"
+#include <thread>
+#include <chrono>
+#include <memory>
 #include <napi.h>
 #include <atomic>
 #include <vector>
@@ -36,6 +40,9 @@ static AudioObjectID g_aggregateDeviceID = kAudioObjectUnknown;
 static AudioDeviceIOProcID g_ioProcID = nullptr;
 static Napi::ThreadSafeFunction g_tsfn;
 static std::atomic<bool> g_running{false};
+static std::unique_ptr<LockFreeRingBuffer> g_ring;
+static std::thread g_pumpThread;
+static AudioStreamBasicDescription g_tapFormat;
 
 static AudioObjectID TranslatePidToAudioObject(pid_t pid) {
   AudioObjectID processObjectID = kAudioObjectUnknown;
@@ -157,12 +164,17 @@ static bool StartCapture(const std::vector<pid_t>& excludePids, double& outSampl
       }
       outSampleRate = tapFormat.mSampleRate;
       outChannels   = tapFormat.mChannelsPerFrame;
+      g_tapFormat = tapFormat;
       bool isFloat  = (tapFormat.mFormatFlags & kAudioFormatFlagIsFloat) != 0;
       if (!isFloat) {
         errorOut = "tap format is not float32 PCM — JS-side chunk parsing assumes float32; "
                    "conversion needed (see integration notes)";
         // Not fatal here — surfaced as a warning so you can decide whether to proceed.
       }
+
+      size_t bytesPerSample = isFloat ? sizeof(float) : sizeof(int16_t);
+      size_t ringCapacity = (size_t)(outSampleRate * outChannels * bytesPerSample * 2); // ~2 sec headroom
+      g_ring = std::make_unique<LockFreeRingBuffer>(ringCapacity);
 
       status = AudioDeviceCreateIOProcIDWithBlock(
           &g_ioProcID, g_aggregateDeviceID, nullptr,
@@ -171,19 +183,56 @@ static bool StartCapture(const std::vector<pid_t>& excludePids, double& outSampl
             const AudioTimeStamp *inInputTime,
             AudioBufferList *outOutputData,
             const AudioTimeStamp *inOutputTime) {
-            if (!g_running.load()) return;
-            for (UInt32 i = 0; i < inInputData->mNumberBuffers; i++) {
-              const AudioBuffer &buf = inInputData->mBuffers[i];
-              if (buf.mData == nullptr || buf.mDataByteSize == 0) continue;
-              auto *copy = new std::vector<uint8_t>(buf.mDataByteSize);
-              memcpy(copy->data(), buf.mData, buf.mDataByteSize);
-              g_tsfn.BlockingCall(copy, [](Napi::Env env, Napi::Function jsCallback, std::vector<uint8_t>* b) {
-                Napi::Buffer<uint8_t> nodeBuf = Napi::Buffer<uint8_t>::Copy(env, b->data(), b->size());
-                jsCallback.Call({ nodeBuf });
-                delete b;
-              });
+            if (!g_running.load(std::memory_order_relaxed)) return;
+
+            bool nonInterleaved = (g_tapFormat.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+            bool isFloatFmt     = (g_tapFormat.mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+            UInt32 ch = g_tapFormat.mChannelsPerFrame;
+
+            if (!nonInterleaved && isFloatFmt) {
+              // Fast path — already exactly the canonical format we want.
+              for (UInt32 i = 0; i < inInputData->mNumberBuffers; i++) {
+                const AudioBuffer &buf = inInputData->mBuffers[i];
+                if (buf.mData && buf.mDataByteSize > 0) {
+                  g_ring->Write(static_cast<const uint8_t*>(buf.mData), buf.mDataByteSize);
+                }
+              }
+              return;
+            }
+
+            // Slow path — normalize to interleaved float32. Reused
+            // thread_local scratch buffers avoid per-callback heap
+            // allocation once sizes stabilize after the first few calls.
+            if (nonInterleaved) {
+              UInt32 framesPerBuffer = inInputData->mBuffers[0].mDataByteSize /
+                  (isFloatFmt ? sizeof(float) : sizeof(int16_t));
+              static thread_local std::vector<float> interleaved;
+              interleaved.resize(framesPerBuffer * ch);
+              for (UInt32 c = 0; c < inInputData->mNumberBuffers && c < ch; c++) {
+                const AudioBuffer &buf = inInputData->mBuffers[c];
+                if (isFloatFmt) {
+                  const float* src = static_cast<const float*>(buf.mData);
+                  for (UInt32 f = 0; f < framesPerBuffer; f++) interleaved[f * ch + c] = src[f];
+                } else {
+                  const int16_t* src = static_cast<const int16_t*>(buf.mData);
+                  for (UInt32 f = 0; f < framesPerBuffer; f++) interleaved[f * ch + c] = src[f] / 32768.0f;
+                }
+              }
+              g_ring->Write(reinterpret_cast<const uint8_t*>(interleaved.data()),
+                            interleaved.size() * sizeof(float));
+            } else {
+              // Interleaved but not float (e.g. int16) — convert in place.
+              const AudioBuffer &buf = inInputData->mBuffers[0];
+              UInt32 frames = buf.mDataByteSize / (sizeof(int16_t) * ch);
+              static thread_local std::vector<float> converted;
+              converted.resize(frames * ch);
+              const int16_t* src = static_cast<const int16_t*>(buf.mData);
+              for (UInt32 i = 0; i < frames * ch; i++) converted[i] = src[i] / 32768.0f;
+              g_ring->Write(reinterpret_cast<const uint8_t*>(converted.data()),
+                            converted.size() * sizeof(float));
             }
           });
+      
       if (status != noErr) {
         errorOut = "AudioDeviceCreateIOProcIDWithBlock failed, OSStatus=" + std::to_string(status);
         AudioHardwareDestroyAggregateDevice(g_aggregateDeviceID);
@@ -210,6 +259,36 @@ static bool StartCapture(const std::vector<pid_t>& excludePids, double& outSampl
     } else {
       errorOut = "requires macOS 14.4 or later";
       return false;
+    }
+  }
+}
+
+static void PumpThreadProc() {
+  std::vector<uint8_t> scratch;
+  auto lastDropLog = std::chrono::steady_clock::now();
+
+  while (g_running.load(std::memory_order_relaxed)) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    size_t got = g_ring->Read(scratch, 64 * 1024);
+    if (got > 0) {
+      auto* copy = new std::vector<uint8_t>(scratch.begin(), scratch.begin() + got);
+      napi_status status = g_tsfn.NonBlockingCall(copy,
+          [](Napi::Env env, Napi::Function jsCallback, std::vector<uint8_t>* buf) {
+            Napi::Buffer<uint8_t> nodeBuf = Napi::Buffer<uint8_t>::Copy(env, buf->data(), buf->size());
+            jsCallback.Call({ nodeBuf });
+            delete buf;
+          });
+      if (status != napi_ok) delete copy;
+    }
+
+    auto now = std::chrono::steady_clock::now();
+    if (now - lastDropLog > std::chrono::seconds(5)) {
+      size_t dropped = g_ring->DroppedBytesAndReset();
+      if (dropped > 0) {
+        fprintf(stderr, "[loopback-capture] dropped %zu bytes in last 5s (consumer behind)\n", dropped);
+      }
+      lastDropLog = now;
     }
   }
 }
@@ -250,7 +329,7 @@ Napi::Value Start(const Napi::CallbackInfo& info) {
     pids.push_back((pid_t)pidArray.Get(i).As<Napi::Number>().Int32Value());
   }
   Napi::Function callback = info[1].As<Napi::Function>();
-  g_tsfn = Napi::ThreadSafeFunction::New(env, callback, "MacLoopbackAudioChunk", 0, 1);
+  g_tsfn = Napi::ThreadSafeFunction::New(env, callback, "MacLoopbackAudioChunk", /*maxQueueSize=*/ 8, /*initialThreadCount=*/ 1);
 
   double sampleRate = 0;
   UInt32 channels = 0;
@@ -260,6 +339,8 @@ Napi::Value Start(const Napi::CallbackInfo& info) {
     Napi::Error::New(env, error).ThrowAsJavaScriptException();
     return env.Null();
   }
+
+  g_pumpThread = std::thread(PumpThreadProc);
 
   Napi::Object result = Napi::Object::New(env);
   result.Set("sampleRate", Napi::Number::New(env, sampleRate));
@@ -271,6 +352,7 @@ Napi::Value Start(const Napi::CallbackInfo& info) {
 Napi::Value Stop(const Napi::CallbackInfo& info) {
   Napi::Env env = info.Env();
   StopCapture();
+  if (g_pumpThread.joinable()) g_pumpThread.join();
   g_tsfn.Release();
   return Napi::Boolean::New(env, true);
 }
