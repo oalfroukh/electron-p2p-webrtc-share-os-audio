@@ -5,7 +5,6 @@
   "main": "index.js",
   "gypfile": true,
   "dependencies": {
-    "node-addon-api": "^7.1.0",
-    "electron-p2p-webrtc-share-os-audio": "file:.."
+    "node-addon-api": "^7.1.0"
   }
 }
