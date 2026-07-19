@@ -446,9 +446,7 @@ function pickScreen() {
       try {
         let stream;
 
-        const platform = await window.electronAPI.getPlatform();
         const useNativeFix =
-          platform === "win32" &&
           $("picker-native-fix-row").style.display !== "none" &&
           $("chk-native-audio-fix").checked;
 
@@ -1530,10 +1528,7 @@ $("btn-webrtc-internals").onclick = () => {
 
   log("Ready — join a room on both PCs (same Room ID).", "info");
 
-  const platform = await window.electronAPI.getPlatform();
-  if (platform === "win32") {
-    $("picker-native-fix-row").style.display = "flex";
-  }
+  $("picker-native-fix-row").style.display = "flex";
 })();
 
 // Exposed globally for inline onclick
