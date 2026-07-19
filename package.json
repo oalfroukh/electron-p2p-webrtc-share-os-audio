@@ -1,6 +1,6 @@
 {
-  "name": "setDisplayMediaRequestHandlerTest",
-  "productName": "setDisplayMediaRequestHandlerTest",
+  "name": "electron-p2p-webrtc-share-os-audio",
+  "productName": "electron-p2p-webrtc-share-os-audio",
   "description": "My Electron application description",
   "keywords": [],
   "main": "./main.js",
