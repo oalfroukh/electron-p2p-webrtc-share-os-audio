@@ -7,7 +7,8 @@
   "version": "1.0.0",
   "author": "oalfroukh",
   "scripts": {
-    "start": "electron ."
+    "start": "electron .",
+    "buildNative": "npx electron-rebuild -f -m ./native -w loopback_capture"
   },
   "dependencies": {
     "uuid": "14.0.1",
