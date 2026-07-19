@@ -4,61 +4,101 @@ const {
   ipcMain,
   desktopCapturer,
   session,
+  utilityProcess,
 } = require("electron");
 const path = require("path");
 const os = require("os");
 const WebSocket = require("ws");
 const { v4: uuidv4 } = require("uuid");
-const loopbackCapture = require("./native");
+const {
+  isNativeLoopbackCaptureSupported,
+} = require("./utils/platform-support");
 
+let captureWorker = null;
 let nativeCaptureActive = false;
 
+function spawnCaptureWorker() {
+  const workerPath = path.join(__dirname, "workers", "capture-worker.js");
+  const child = utilityProcess.fork(workerPath, [], {
+    serviceName: "os-audio-capture",
+    stdio: "pipe", // surfaces worker's console output through main for debugging
+  });
+
+  child.stdout?.on("data", (d) =>
+    console.log("[capture-worker]", d.toString()),
+  );
+  child.stderr?.on("data", (d) =>
+    console.error("[capture-worker]", d.toString()),
+  );
+
+  child.on("exit", (code) => {
+    console.warn(`[capture-worker] exited unexpectedly, code=${code}`);
+    captureWorker = null;
+    nativeCaptureActive = false;
+  });
+
+  child.on("message", (msg) => {
+    if (msg.type === "chunk" && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send(
+        "native-os-audio-chunk",
+        Buffer.from(msg.buffer),
+      );
+    } else {
+      console.log("Received unexpected message from capture worker:", msg);
+    }
+  });
+
+  return child;
+}
+
 ipcMain.handle("start-native-os-audio-capture", () => {
-  if (!loopbackCapture.isSupported()) {
+  console.log("Starting native OS audio capture...");
+  if (!isNativeLoopbackCaptureSupported()) {
     return { ok: false, reason: "unsupported-platform-or-build" };
   }
   // Always start clean. Silently reusing a stale "already active" capture
   // is exactly what let a second share's session run alongside an
   // un-stopped first session's chunk delivery.
-  if (nativeCaptureActive) {
-    loopbackCapture.stop();
+  if (nativeCaptureActive && captureWorker) {
+    captureWorker.postMessage({ type: "stop" });
     nativeCaptureActive = false;
   }
-
-  try {
-    // On macOS this list MUST include every helper process (renderer, GPU,
-    // utility) — CATapDescription excludes only the literal PIDs given, with
-    // no tree semantics like Windows. app.getAppMetrics() gives exactly that.
-    const allPids = [process.pid, ...app.getAppMetrics().map((m) => m.pid)];
-    const uniquePids = [...new Set(allPids)];
-
-    const result = loopbackCapture.start(uniquePids, (chunk) => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send("native-os-audio-chunk", chunk);
-      }
-    });
-    nativeCaptureActive = true;
-
-    const sampleRate = (result && result.sampleRate) || 48000;
-    const channels = (result && result.channels) || 2;
-    if (result && result.warning) {
-      console.warn("[loopback-capture]", result.warning);
-    }
-    return {
-      ok: true,
-      sampleRate,
-      channels,
-      bitsPerSample: 32,
-      warning: result?.warning,
-    };
-  } catch (e) {
-    return { ok: false, reason: e.message };
+  if (!captureWorker) {
+    captureWorker = spawnCaptureWorker();
   }
+  // On macOS this list MUST include every helper process (renderer, GPU,
+  // utility) — CATapDescription excludes only the literal PIDs given, with
+  // no tree semantics like Windows. app.getAppMetrics() gives exactly that.
+  const allPids = [process.pid, ...app.getAppMetrics().map((m) => m.pid)];
+  const uniquePids = [...new Set(allPids)];
+
+  return new Promise((resolve) => {
+    const onMessage = (msg) => {
+      if (msg.type === "started") {
+        captureWorker.off("message", onMessage);
+        nativeCaptureActive = true;
+        const r = msg.result || {};
+        resolve({
+          ok: true,
+          sampleRate: r.sampleRate || 48000,
+          channels: r.channels || 2,
+          bitsPerSample: 32,
+          warning: r.warning,
+        });
+      } else if (msg.type === "error") {
+        captureWorker.off("message", onMessage);
+        resolve({ ok: false, reason: msg.message });
+      }
+    };
+    captureWorker.on("message", onMessage);
+    captureWorker.postMessage({ type: "start", pids: uniquePids });
+  });
 });
 
 ipcMain.handle("stop-native-os-audio-capture", () => {
-  if (nativeCaptureActive) {
-    loopbackCapture.stop();
+  console.log("Stopping native OS audio capture...");
+  if (captureWorker && nativeCaptureActive) {
+    captureWorker.postMessage({ type: "stop" });
     nativeCaptureActive = false;
   }
   return true;
@@ -66,8 +106,14 @@ ipcMain.handle("stop-native-os-audio-capture", () => {
 
 // Safety: make sure native capture doesn't outlive the window/app
 app.on("before-quit", () => {
-  if (nativeCaptureActive) {
-    loopbackCapture.stop();
+  if (captureWorker) {
+    try {
+      captureWorker.postMessage({ type: "stop" });
+    } catch {}
+    try {
+      captureWorker.kill();
+    } catch {}
+    captureWorker = null;
     nativeCaptureActive = false;
   }
 });
