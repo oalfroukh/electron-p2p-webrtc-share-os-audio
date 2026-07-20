@@ -10,9 +10,7 @@ const path = require("path");
 const os = require("os");
 const WebSocket = require("ws");
 const { v4: uuidv4 } = require("uuid");
-const {
-  isNativeLoopbackCaptureSupported,
-} = require("./utils/platform-support");
+const { isNativeLoopbackCaptureSupported } = require("./native");
 
 let captureWorker = null;
 let nativeCaptureActive = false;
