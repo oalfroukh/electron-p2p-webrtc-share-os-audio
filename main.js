@@ -31,8 +31,6 @@ function spawnCaptureWorker() {
 
   child.on("exit", (code) => {
     console.warn(`[capture-worker] exited unexpectedly, code=${code}`);
-    captureWorker = null;
-    nativeCaptureActive = false;
   });
 
   child.on("message", (msg) => {
@@ -57,10 +55,7 @@ ipcMain.handle("start-native-os-audio-capture", () => {
   // Always start clean. Silently reusing a stale "already active" capture
   // is exactly what let a second share's session run alongside an
   // un-stopped first session's chunk delivery.
-  if (nativeCaptureActive && captureWorker) {
-    captureWorker.postMessage({ type: "stop" });
-    nativeCaptureActive = false;
-  }
+  stopCapture();
   if (!captureWorker) {
     captureWorker = spawnCaptureWorker();
   }
@@ -84,6 +79,7 @@ ipcMain.handle("start-native-os-audio-capture", () => {
           warning: r.warning,
         });
       } else if (msg.type === "error") {
+        console.error(`[capture-worker] error: ${msg.message}`);
         captureWorker.off("message", onMessage);
         resolve({ ok: false, reason: msg.message });
       }
@@ -95,27 +91,24 @@ ipcMain.handle("start-native-os-audio-capture", () => {
 
 ipcMain.handle("stop-native-os-audio-capture", () => {
   console.log("Stopping native OS audio capture...");
-  if (captureWorker && nativeCaptureActive) {
-    captureWorker.postMessage({ type: "stop" });
-    nativeCaptureActive = false;
-  }
+  stopCapture();
   return true;
 });
 
 // Safety: make sure native capture doesn't outlive the window/app
 app.on("before-quit", () => {
+  stopCapture();
+});
+
+function stopCapture() {
   if (captureWorker) {
     try {
       captureWorker.postMessage({ type: "stop" });
     } catch {}
-    try {
-      captureWorker.kill();
-    } catch {}
     captureWorker = null;
-    nativeCaptureActive = false;
   }
-});
-
+  nativeCaptureActive = false;
+}
 // ─── Local IP helper ─────────────────────────────────────────────────────────
 function getLocalIPs() {
   const ifaces = os.networkInterfaces();
